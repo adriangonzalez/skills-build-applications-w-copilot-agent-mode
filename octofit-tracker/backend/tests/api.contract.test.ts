@@ -51,6 +51,24 @@ describe('OctoFit API contract', () => {
       expect(Number.isNaN(Date.parse(activity.occurredAt))).toBe(false);
     }
   });
+  it('rejects invalid activity details and missing individual references', async () => {
+    const { user, team } = await createUserAndTeam('Mona', 'mona@example.com', 'Mona');
+    const valid = { userId: user._id.toString(), teamId: team._id.toString(), type: 'run', minutes: 30 };
+    const missingId = new mongoose.Types.ObjectId().toString();
+    for (const input of [
+      { ...valid, userId: missingId },
+      { ...valid, teamId: missingId },
+      { ...valid, type: '  ' },
+      { ...valid, minutes: 0 },
+      { ...valid, minutes: -1 },
+      { ...valid, minutes: '30' },
+    ]) {
+      const response = await request(app).post('/api/activities').send(input);
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(response.status).toBeLessThan(500);
+    }
+    expect(await Activity.countDocuments()).toBe(0);
+  });
   it('creates teams and exposes members', async () => {
     const member = await User.create({ name: 'Mona', email: 'mona@example.com', fitnessGoal: 'endurance' });
     const invalid = await request(app).post('/api/teams').send({ mascot: 'Mona' });
@@ -62,6 +80,24 @@ describe('OctoFit API contract', () => {
     expect(listed.body.teams).toHaveLength(1);
     expect(listed.body.teams[0]).toMatchObject({ name: 'Octocats', mascot: 'Mona' });
     expect(listed.body.teams[0].members.map((id: string) => id.toString())).toContain(member._id.toString());
+  });
+  it('rejects invalid team details and defaults omitted members to an empty list', async () => {
+    const valid = { name: 'Octocats', mascot: 'Mona' };
+    for (const input of [
+      { ...valid, name: '  ' },
+      { ...valid, mascot: '' },
+      { ...valid, members: 'not-an-array' },
+      { ...valid, members: ['not-an-id'] },
+      { ...valid, members: [new mongoose.Types.ObjectId().toString()] },
+    ]) {
+      const response = await request(app).post('/api/teams').send(input);
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(response.status).toBeLessThan(500);
+    }
+    expect(await Team.countDocuments()).toBe(0);
+    const created = await request(app).post('/api/teams').send(valid);
+    expect(created.status).toBe(201);
+    expect(created.body.team.members).toEqual([]);
   });
   it('orders leaderboard entries by total points', async () => {
     const mona = await createUserAndTeam('Mona', 'mona@example.com', 'Mona', 'Octocats');
@@ -76,6 +112,24 @@ describe('OctoFit API contract', () => {
     expect(response.body.leaderboard.map(({ teamName, totalPoints, rank }: { teamName: string; totalPoints: number; rank: number }) => ({ teamName, totalPoints, rank }))).toEqual([
       { teamName: 'Robocats', totalPoints: 35, rank: 1 },
       { teamName: 'Octocats', totalPoints: 25, rank: 2 },
+    ]);
+  });
+  it('returns an empty leaderboard and orders tied scores deterministically', async () => {
+    const empty = await request(app).get('/api/leaderboard');
+    expect(empty.status).toBe(200);
+    expect(empty.body.leaderboard).toEqual([]);
+
+    const zed = await createUserAndTeam('Zed', 'zed@example.com', 'Zed', 'Zed team');
+    const ada = await createUserAndTeam('Ada', 'ada@example.com', 'Ada', 'Ada team');
+    await Activity.create([
+      { user: zed.user._id, team: zed.team._id, type: 'run', minutes: 10, points: 10, occurredAt: new Date() },
+      { user: ada.user._id, team: ada.team._id, type: 'run', minutes: 10, points: 10, occurredAt: new Date() },
+    ]);
+    const response = await request(app).get('/api/leaderboard');
+    expect(response.status).toBe(200);
+    expect(response.body.leaderboard).toEqual([
+      { teamName: 'Ada team', totalPoints: 10, rank: 1 },
+      { teamName: 'Zed team', totalPoints: 10, rank: 2 },
     ]);
   });
   it('suggests workouts that match each user activity pattern', async () => {
@@ -102,5 +156,35 @@ describe('OctoFit API contract', () => {
     const unknownResponse = await request(app).get('/api/workouts/suggestions/nobody%40example.com');
     expect(unknownResponse.status).toBeGreaterThanOrEqual(400);
     expect(unknownResponse.status).toBeLessThan(500);
+  });
+  it('uses the user\'s dominant activity and falls back to their goal without recognized activity', async () => {
+    const active = await createUserAndTeam('Active', 'active@example.com', 'Mona');
+    const beginner = await createUserAndTeam('Beginner', 'beginner@example.com', 'Hubot');
+    await User.updateOne({ _id: active.user._id }, { $set: { fitnessGoal: 'strength' } });
+    await User.updateOne({ _id: beginner.user._id }, { $set: { fitnessGoal: 'strength' } });
+    await Activity.create([
+      { user: active.user._id, team: active.team._id, type: 'run', minutes: 30, points: 30, occurredAt: new Date() },
+      { user: active.user._id, team: active.team._id, type: 'strength', minutes: 10, points: 10, occurredAt: new Date() },
+      { user: beginner.user._id, team: beginner.team._id, type: 'other', minutes: 20, points: 20, occurredAt: new Date() },
+    ]);
+    await Workout.create([
+      { title: 'Intervals', focus: 'endurance', minutes: 30, difficulty: 'moderate' },
+      { title: 'Strength Circuit', focus: 'strength', minutes: 30, difficulty: 'moderate' },
+    ]);
+
+    const activeResponse = await request(app).get('/api/workouts/suggestions/active%40example.com');
+    expect(activeResponse.status).toBe(200);
+    expect(activeResponse.body.suggestions).toHaveLength(1);
+    expect(activeResponse.body.suggestions[0]).toMatchObject({ title: 'Intervals', reason: expect.stringMatching(/run/i) });
+
+    const beginnerResponse = await request(app).get('/api/workouts/suggestions/beginner%40example.com');
+    expect(beginnerResponse.status).toBe(200);
+    expect(beginnerResponse.body.suggestions).toHaveLength(1);
+    expect(beginnerResponse.body.suggestions[0]).toMatchObject({ title: 'Strength Circuit', reason: expect.stringMatching(/strength.*goal/i) });
+
+    await Workout.deleteMany({ focus: 'strength' });
+    const noMatches = await request(app).get('/api/workouts/suggestions/beginner%40example.com');
+    expect(noMatches.status).toBe(200);
+    expect(noMatches.body.suggestions).toEqual([]);
   });
 });
